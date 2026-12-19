@@ -1,0 +1,505 @@
+import { randomBytes } from 'node:crypto';
+import { chromium, type APIResponse, type Browser, type BrowserContext, type Page } from 'playwright';
+import { config } from '../config.js';
+import { log } from '../log.js';
+
+// ---------------------------------------------------------------------------
+// Shared browser: one Chromium process, one BrowserContext (cookie jar) per user.
+// ---------------------------------------------------------------------------
+let browserPromise: Promise<Browser> | null = null;
+
+function getBrowser(): Promise<Browser> {
+  if (!browserPromise) {
+    const p = chromium.launch({ headless: config.headless, args: ['--disable-dev-shm-usage'] });
+    browserPromise = p;
+    p.then(
+      b => b.on('disconnected', () => {
+        log.warn('browser disconnected');
+        if (browserPromise === p) browserPromise = null;
+      }),
+      () => { if (browserPromise === p) browserPromise = null; },
+    );
+  }
+  return browserPromise;
+}
+
+export async function closeBrowser(): Promise<void> {
+  const p = browserPromise;
+  browserPromise = null;
+  if (p) await (await p).close().catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Selectors observed on idp.kuleuven.be (Dec 2026).
+// ---------------------------------------------------------------------------
+const SEL = {
+  /** First IdP screen: "Log in met KU Leuven Authenticator". Renders ~3 s after load. */
+  authenticatorLogin: '#btnnextauthlogin',
+  rememberDevice: '#__Host-rememberDevice',
+  /** Second IdP screen, shown behind the QR modal; clicking it (re)opens the QR. */
+  scanButton: '#btn-nextauth-scan',
+  /** The QR is an <img data:...> wrapped in a deep link that opens the Authenticator app. */
+  qrLink: 'a[href*="/apps/authenticator/"]',
+  /** Any open Bootstrap modal (the QR modal fades in on its own after the first click). */
+  openModal: '.modal.show',
+};
+
+export type SessionState =
+  | 'idle'           // nothing started yet
+  | 'starting'       // browser is driving towards the QR screen
+  | 'awaiting_scan'  // QR is ready, waiting for the user to approve on their phone
+  | 'authenticated'  // logged in, API calls work
+  | 'login_failed'   // QR attempt timed out or the flow broke
+  | 'expired'        // was logged in, Toledo/IdP session ended
+  | 'closed';        // closed (idle timeout, logout, shutdown)
+
+export class NotAuthenticatedError extends Error {}
+
+export class ToledoApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export interface ToledoUser {
+  id: string;
+  userName?: string;
+  name?: string;
+}
+
+export interface QrSnapshot {
+  png: Buffer;
+  deepLink: string;
+  version: number;
+  updatedAt: number;
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+export class ToledoSession {
+  state: SessionState = 'idle';
+  lastError?: string;
+  lastActivity = Date.now();
+  /** Secret id in the login-page URL. Rotated for every login attempt. */
+  loginId?: string;
+  qr?: QrSnapshot;
+  user?: ToledoUser;
+  authenticatedAt?: number;
+
+  private context?: BrowserContext;
+  private page?: Page;
+  private loginStartedAt = 0;
+  private lastProgressAt = 0;
+  private pollTimer?: NodeJS.Timeout;
+  private pollBusy = false;
+  private keepaliveTimer?: NodeJS.Timeout;
+  private waiters: Array<() => void> = [];
+  private lock: Promise<unknown> = Promise.resolve();
+
+  constructor(readonly userKey: string) {}
+
+  // ------------------------------------------------------------------ public
+
+  get loginUrl(): string | undefined {
+    return this.loginId ? `${config.publicBaseUrl}/login/${this.loginId}` : undefined;
+  }
+
+  touch(): void {
+    this.lastActivity = Date.now();
+  }
+
+  /** The logged-in user, or a NotAuthenticatedError telling the agent what to do. */
+  requireUser(): ToledoUser {
+    if (this.state !== 'authenticated' || !this.user) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    return this.user;
+  }
+
+  /**
+   * Start (or reuse) a QR login attempt. Resolves once the QR is ready, or once
+   * we are authenticated (silent SSO / still-valid session).
+   */
+  startLogin(): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.state === 'closed') throw new Error('session is closed');
+      if (this.state === 'authenticated' && (await this.probeAuth())) return; // nothing to do
+      if (this.state === 'awaiting_scan' && this.qr && !this.loginTimedOut()) return; // reuse live attempt
+
+      this.stopPolling();
+      this.qr = undefined;
+      this.lastError = undefined;
+      this.loginId = randomBytes(24).toString('base64url');
+      this.loginStartedAt = this.lastProgressAt = Date.now();
+      this.setState('starting');
+
+      try {
+        const page = await this.ensurePage();
+        await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded' });
+        const outcome = await this.driveToQr(45_000);
+        if (outcome === 'authenticated') {
+          await this.onAuthenticated();
+          return;
+        }
+        this.setState('awaiting_scan');
+        this.pollTimer = setInterval(() => void this.pollLogin(), 1500);
+        log.info(`[${this.userKey}] QR ready, waiting for scan`);
+      } catch (err) {
+        this.fail(`could not reach the QR screen: ${errMsg(err)}`);
+        throw err;
+      }
+    });
+  }
+
+  /** Wait until the login attempt is no longer pending, or `ms` elapses. */
+  async waitForLogin(ms: number): Promise<void> {
+    const deadline = Date.now() + ms;
+    while ((this.state === 'starting' || this.state === 'awaiting_scan') && Date.now() < deadline) {
+      await new Promise<void>(resolve => {
+        const t = setTimeout(resolve, Math.min(1000, deadline - Date.now()));
+        this.waiters.push(() => { clearTimeout(t); resolve(); });
+      });
+    }
+  }
+
+  /**
+   * GET a Blackboard Learn public REST endpoint with the browser's cookies.
+   * `path` is relative to /learn/api/public (e.g. "/v1/users/me") or a full
+   * "/learn/api/public/..." path as returned in paging.nextPage.
+   */
+  async api<T = any>(path: string, params?: Record<string, string | number | boolean | undefined>): Promise<T> {
+    if (this.state !== 'authenticated') throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    let res = await this.rawGet(path, params);
+    if (isAuthFailure(res)) {
+      log.info(`[${this.userKey}] API said unauthenticated, trying silent re-auth`);
+      if (await this.silentReauth()) {
+        res = await this.rawGet(path, params);
+      }
+      if (isAuthFailure(res)) {
+        this.markExpired('Toledo session expired');
+        throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+      }
+    }
+    if (!res.ok()) {
+      const body = (await res.text().catch(() => '')).slice(0, 300);
+      throw new ToledoApiError(res.status(), `Toledo API ${res.status()} for ${path}: ${body}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async close(reason: string, opts: { logout?: boolean } = {}): Promise<void> {
+    if (this.state === 'closed') return;
+    log.info(`[${this.userKey}] closing session: ${reason}`);
+    this.stopPolling();
+    this.stopKeepalive();
+    const ctx = this.context;
+    this.context = undefined;
+    this.page = undefined;
+    this.qr = undefined;
+    this.loginId = undefined;
+    this.user = undefined;
+    this.lastError = reason;
+    this.setState('closed');
+    if (ctx) {
+      if (opts.logout) {
+        // Best effort: end the Blackboard and IdP sessions server-side too.
+        for (const url of [`${config.toledoBaseUrl}/webapps/login/?action=logout`, 'https://idp.kuleuven.be/idp/profile/Logout']) {
+          await ctx.request.get(url, { timeout: 10_000, failOnStatusCode: false }).catch(() => {});
+        }
+      }
+      await ctx.close().catch(() => {});
+    }
+  }
+
+  status() {
+    return {
+      state: this.state,
+      user: this.user ? { name: this.user.name, userName: this.user.userName } : undefined,
+      loginUrl: this.state === 'awaiting_scan' || this.state === 'starting' ? this.loginUrl : undefined,
+      qrAgeSeconds: this.qr ? Math.round((Date.now() - this.qr.updatedAt) / 1000) : undefined,
+      loggedInMinutes: this.authenticatedAt ? Math.round((Date.now() - this.authenticatedAt) / 60_000) : undefined,
+      idleTimeoutMinutesLeft: Math.max(0, Math.round((config.idleTimeoutMs - (Date.now() - this.lastActivity)) / 60_000)),
+      lastError: this.lastError,
+    };
+  }
+
+  notAuthenticatedMessage(): string {
+    switch (this.state) {
+      case 'starting':
+      case 'awaiting_scan':
+        return `Login in progress: the user still has to approve it at ${this.loginUrl}. Call toledo_login_status with wait_seconds to wait.`;
+      case 'expired':
+        return 'The Toledo session expired. Call toledo_login_start to log in again (a new QR scan is needed).';
+      case 'login_failed':
+        return `The last login attempt failed (${this.lastError}). Call toledo_login_start to try again.`;
+      default:
+        return 'Not logged in to Toledo. Call toledo_login_start first.';
+    }
+  }
+
+  // ----------------------------------------------------------------- browser
+
+  private async ensurePage(): Promise<Page> {
+    if (!this.context || !this.context.browser()?.isConnected()) {
+      const browser = await getBrowser();
+      this.context = await browser.newContext({
+        locale: 'nl-BE',
+        timezoneId: 'Europe/Brussels',
+        viewport: { width: 1280, height: 900 },
+      });
+      this.page = undefined;
+    }
+    if (!this.page || this.page.isClosed()) {
+      this.page = await this.context.newPage();
+    }
+    return this.page;
+  }
+
+  private isAppUrl(url: string): boolean {
+    return url.startsWith(config.toledoBaseUrl + '/') && !url.includes('/auth-saml/') && !url.includes('/webapps/login');
+  }
+
+  private async visible(selector: string): Promise<boolean> {
+    return this.page!.locator(selector).filter({ visible: true }).first().isVisible().catch(() => false);
+  }
+
+  /** Short, non-fatal click: the polling loop retries on the next tick anyway. */
+  private async tryClick(selector: string): Promise<void> {
+    await this.page!.locator(selector).filter({ visible: true }).first().click({ timeout: 3000 }).catch(err => {
+      log.info(`[${this.userKey}] click ${selector} skipped: ${errMsg(err).split('\n')[0]}`);
+    });
+  }
+
+  /** One step through the IdP screens. Returns true if a QR is now captured. */
+  private async advanceIdp(): Promise<boolean> {
+    if (await this.visible(SEL.qrLink)) {
+      await this.captureQr();
+      return true;
+    }
+    if (await this.visible(SEL.openModal)) return false; // QR modal still animating in
+    if (await this.visible(SEL.scanButton)) {
+      await this.tryClick(SEL.scanButton);
+    } else if (await this.visible(SEL.authenticatorLogin)) {
+      if (config.rememberDevice) await this.page!.locator(SEL.rememberDevice).check({ timeout: 3000 }).catch(() => {});
+      await this.tryClick(SEL.authenticatorLogin);
+    }
+    return false;
+  }
+
+  /** Click through the IdP until a QR is visible or we land in Blackboard already logged in. */
+  private async driveToQr(timeoutMs: number): Promise<'qr' | 'authenticated'> {
+    const page = this.page!;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const url = page.url();
+      if (url === 'about:blank') {
+        await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded' });
+      } else if (this.isAppUrl(url)) {
+        if (await this.probeAuth()) return 'authenticated';
+      } else if (await this.advanceIdp()) {
+        return 'qr';
+      }
+      await sleep(500);
+    }
+    throw new Error(`timed out on ${page.url()}`);
+  }
+
+  private async captureQr(): Promise<void> {
+    // The page also holds hidden copies of the deep link; only the visible one is current.
+    const link = this.page!.locator(SEL.qrLink).filter({ visible: true }).first();
+    const deepLink = (await link.getAttribute('href')) ?? '';
+    if (this.qr && this.qr.deepLink === deepLink) return; // unchanged
+    const src = (await link.locator('img').first().getAttribute('src').catch(() => null)) ?? '';
+    const png = src.startsWith('data:image/png;base64,')
+      ? Buffer.from(src.slice('data:image/png;base64,'.length), 'base64')
+      : await link.screenshot();
+    this.qr = { png, deepLink, version: (this.qr?.version ?? 0) + 1, updatedAt: Date.now() };
+    this.lastProgressAt = Date.now();
+  }
+
+  /** Runs every 1.5 s while a QR is shown: detect approval, refresh/restart a stale QR. */
+  private async pollLogin(): Promise<void> {
+    if (this.state !== 'awaiting_scan' || this.pollBusy) return;
+    this.pollBusy = true;
+    try {
+      if (this.loginTimedOut()) {
+        this.fail('the QR was not scanned in time');
+        return;
+      }
+      const page = this.page;
+      if (!page || page.isClosed()) {
+        this.fail('browser page disappeared');
+        return;
+      }
+      const url = page.url();
+      if (url === 'about:blank') {
+        // Known pitfall: the redirect after scanning can drop the page context.
+        await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded' });
+        return;
+      }
+      if (this.isAppUrl(url)) {
+        if (await this.probeAuth()) await this.exclusive(() => this.onAuthenticated());
+        return;
+      }
+      if (await this.advanceIdp()) {
+        this.lastProgressAt = Date.now();
+        return;
+      }
+      // Mid-redirect or an unknown screen (e.g. an "expired" message). Restart the IdP flow if stuck.
+      if (Date.now() - this.lastProgressAt > 20_000) {
+        log.info(`[${this.userKey}] login page stuck on ${url}, restarting IdP flow`);
+        this.lastProgressAt = Date.now();
+        await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded' });
+      }
+    } catch (err) {
+      log.warn(`[${this.userKey}] poll error: ${errMsg(err)}`);
+    } finally {
+      this.pollBusy = false;
+    }
+  }
+
+  private async onAuthenticated(): Promise<void> {
+    if (this.state === 'authenticated' || this.state === 'closed') return;
+    this.stopPolling();
+    const me = await this.rawGet('/v1/users/me');
+    if (!me.ok()) throw new Error(`users/me returned ${me.status()}`);
+    const data: any = await me.json();
+    this.user = {
+      id: data.id,
+      userName: data.userName,
+      name: [data.name?.given, data.name?.family].filter(Boolean).join(' ') || undefined,
+    };
+    this.qr = undefined;
+    this.authenticatedAt = Date.now();
+    this.lastError = undefined;
+    this.setState('authenticated');
+    this.startKeepalive();
+    log.info(`[${this.userKey}] authenticated as ${this.user.userName ?? this.user.id}`);
+    // Park the tab: the Ultra SPA burns CPU and we only need the cookies.
+    await this.page?.goto('about:blank').catch(() => {});
+  }
+
+  /** Re-run SAML in the existing context; succeeds without a QR while the IdP session (4-12 h) lives. */
+  private silentReauth(): Promise<boolean> {
+    return this.exclusive(async () => {
+      if (this.state !== 'authenticated') return false;
+      try {
+        const page = await this.ensurePage();
+        await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline) {
+          if (this.isAppUrl(page.url()) && (await this.probeAuth())) {
+            log.info(`[${this.userKey}] silent re-auth succeeded`);
+            await page.goto('about:blank').catch(() => {});
+            return true;
+          }
+          if ((await this.visible(SEL.authenticatorLogin)) || (await this.visible(SEL.qrLink))) return false;
+          await sleep(500);
+        }
+      } catch (err) {
+        log.warn(`[${this.userKey}] silent re-auth error: ${errMsg(err)}`);
+      }
+      return false;
+    });
+  }
+
+  // ---------------------------------------------------------------- http/api
+
+  private rawGet(path: string, params?: Record<string, string | number | boolean | undefined>): Promise<APIResponse> {
+    if (!this.context) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    if (!path.startsWith('/') || path.includes('..') || path.startsWith('//')) throw new Error(`bad API path: ${path}`);
+    const full = path.startsWith('/learn/api/public/') ? path : `/learn/api/public${path}`;
+    const url = new URL(config.toledoBaseUrl + full);
+    if (url.origin !== new URL(config.toledoBaseUrl).origin) throw new Error(`bad API path: ${path}`);
+    for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
+    return this.context.request.get(url.toString(), {
+      headers: { Accept: 'application/json' },
+      maxRedirects: 0,
+      failOnStatusCode: false,
+      timeout: 30_000,
+    });
+  }
+
+  private async probeAuth(): Promise<boolean> {
+    try {
+      const res = await this.rawGet('/v1/users/me');
+      return res.status() === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  private startKeepalive(): void {
+    this.stopKeepalive();
+    this.keepaliveTimer = setInterval(async () => {
+      if (this.state !== 'authenticated') return;
+      try {
+        const res = await this.rawGet('/v1/users/me');
+        if (isAuthFailure(res) && !(await this.silentReauth())) this.markExpired('Toledo session expired (keepalive)');
+      } catch (err) {
+        log.warn(`[${this.userKey}] keepalive error: ${errMsg(err)}`);
+      }
+    }, config.keepaliveMs);
+  }
+
+  // ------------------------------------------------------------------- utils
+
+  private loginTimedOut(): boolean {
+    return Date.now() - this.loginStartedAt > config.loginTimeoutMs;
+  }
+
+  private fail(reason: string): void {
+    log.warn(`[${this.userKey}] login failed: ${reason}`);
+    this.stopPolling();
+    this.qr = undefined;
+    this.lastError = reason;
+    this.setState('login_failed');
+    void this.page?.goto('about:blank').catch(() => {});
+  }
+
+  private markExpired(reason: string): void {
+    if (this.state !== 'authenticated') return;
+    log.info(`[${this.userKey}] ${reason}`);
+    this.stopKeepalive();
+    this.user = undefined;
+    this.authenticatedAt = undefined;
+    this.lastError = reason;
+    this.setState('expired');
+  }
+
+  private setState(s: SessionState): void {
+    this.state = s;
+    const w = this.waiters;
+    this.waiters = [];
+    w.forEach(fn => fn());
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = undefined;
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = undefined;
+  }
+
+  /** Serialize browser-driving operations for this session. */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lock.then(fn, fn);
+    this.lock = run.catch(() => {});
+    return run;
+  }
+}
+
+function isAuthFailure(res: APIResponse): boolean {
+  const s = res.status();
+  if (s === 401) return true;
+  if (s >= 300 && s < 400) {
+    const loc = res.headers()['location'] ?? '';
+    return /idp\.kuleuven\.be|auth-saml|webapps\/login/.test(loc);
+  }
+  return false;
+}
+
+export function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
