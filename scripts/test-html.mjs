@@ -9,13 +9,14 @@ const cases = [
   ['<a href="https://x.be/y">site</a>', 'site (https://x.be/y)'],
   ['<a href="https://x.be/y">https://x.be/y</a>', 'https://x.be/y'],
   [
-    '<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2?sig=abc" data-bbfile="{&quot;linkName&quot;:&quot;slides.pdf&quot;,&quot;mimeType&quot;:&quot;application/pdf&quot;}"></a>',
-    '[file: slides.pdf]',
+    '<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2_1?sig=abc" data-bbfile="{&quot;linkName&quot;:&quot;slides.pdf&quot;,&quot;mimeType&quot;:&quot;application/pdf&quot;}"></a>',
+    '[file: slides.pdf | file_ref: xid-2_1]',
   ],
-  ['<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2">Lecture 1.pdf</a>', '[file: Lecture 1.pdf]'],
-  ['<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2"></a>', '[file: unnamed]'],
+  ['<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2_1">Lecture 1.pdf</a>', '[file: Lecture 1.pdf | file_ref: xid-2_1]'],
+  ['<a href="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/xid-2_1"></a>', '[file: unnamed | file_ref: xid-2_1]'],
   ['<img src="https://ultra.edu.kuleuven.cloud/bbcswebdav/pid-1/x.png" alt="diagram">', '[image: diagram]'],
   ['A &amp;lt; B &#233; &#x41;', 'A &lt; B é A'],
+  ['<a href="https://p.cygnus.cc.kuleuven.be/bbcswebdav/pid-1/xid-3_3">manual</a>', '[manual: legacy link to the old Toledo, no longer available]'],
 ];
 
 for (const [html, expected] of cases) assert.equal(htmlToText(html), expected, html);

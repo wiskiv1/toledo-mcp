@@ -10,3 +10,9 @@ services:
       # Bind to localhost and put a TLS reverse proxy (Caddy, Traefik, Cloudflare Tunnel) in front.
       - "127.0.0.1:8787:8787"
     mem_limit: 1g
+    # Optional: keep logged-in sessions across restarts (set PERSIST_SESSIONS_DIR=/data/sessions)
+    # volumes:
+    #   - toledo-sessions:/data/sessions
+
+# volumes:
+#   toledo-sessions:

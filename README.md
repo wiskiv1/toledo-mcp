@@ -10,6 +10,17 @@ After login, the browsing tools call Toledo's Blackboard Learn REST API
 (`https://ultra.edu.kuleuven.cloud/learn/api/public/...`) with the browser's session cookies, so
 they return clean JSON instead of scraped HTML.
 
+## Scope
+
+In scope (read-only): the courses you are enrolled in and everything inside them (documents,
+files, links, videos, assignments with their deadlines), announcements, the Toledo calendar, and the
+lecture timetable from KU Loket.
+
+Out of scope on purpose: grades and feedback, the ISP, the IER/exam schedule, and the rest of KU Loket.
+The server instructions tell the agent to send the user to Toledo/KU Loket in a browser for those.
+The KU Loket access is hard-limited to the timetable OData service (`ZC_EP_SCHEDULE_SRV`), and exam events
+(`EXA`) are filtered out on the server.
+
 ## Tools
 
 | Tool | What it does |
@@ -18,9 +29,13 @@ they return clean JSON instead of scraped HTML.
 | `toledo_login_status` | Session state; `wait_seconds` (max 55) blocks until a pending login finishes. |
 | `toledo_list_courses` | Your courses, most recently accessed first. Optional `query`, `include_unavailable`. |
 | `toledo_get_course` | One course's details. |
-| `toledo_list_contents` | A course's content tree, one level at a time (`parent_id` for folders/modules). |
-| `toledo_get_content` | One item's text, link and file names. For an Ultra document (a folder whose text lives in a hidden `ultraDocumentBody` child) it inlines the text and lists the other children. Files embedded in the text show as `[file: name.pdf]`. |
-| `toledo_list_announcements` | A course's announcements, newest first. |
+| `toledo_list_contents` | A course's content tree, one level at a time. Each item has a `kind` (folder, document, file, link, course link, video, video gallery, assignment, external tool) and a `toledoUrl` deep link. |
+| `toledo_get_content` | One item: text (Ultra document text inlined), attachments, embedded files (`file_ref`), assignment instructions and due date, course-link targets. |
+| `toledo_read_file` | Download a file (attachment or embedded) and return its text (PDF, PPTX, DOCX, XLSX, plain text) or the raw file as an MCP resource. |
+| `toledo_find` | Search a whole course by text and/or kind (e.g. all videos, all assignments). |
+| `toledo_list_announcements` | One course's announcements, or the newest across all courses. |
+| `toledo_calendar` | Deadlines and course events from the Toledo calendar. |
+| `kuleuven_timetable` | Lecture timetable (uurrooster) from KU Loket, without exams. |
 | `toledo_logout` | Ends the session and closes its browser. |
 
 ## Session rules
@@ -33,7 +48,19 @@ they return clean JSON instead of scraped HTML.
 - **Silent re-login:** if Blackboard's own session lapses, the server replays SAML in the same
   browser. That works without a QR for as long as the KU Leuven IdP session lives (4 to 12 hours, tied to
   the server's IP). After that, the tools return "session expired, call `toledo_login_start`".
-- Nothing is written to disk. Restarting the container logs everyone out.
+- By default nothing is written to disk and restarting logs everyone out. With `PERSIST_SESSIONS_DIR`
+  set, each user's cookie jar is saved there (mode 0600) so a restart does not need a new scan while
+  the SSO session lives. The file is deleted on logout and on idle timeout.
+
+## Multiple users
+
+Each token (later: each OAuth user) gets its own browser context (separate cookie jar), its own login
+links and its own saved session file. Two rules stop one user's Toledo from reaching another user:
+
+1. **Pin:** `MCP_AUTH_TOKENS="me:<token>:r0123456"` binds a user to one KU Leuven account. Without a pin,
+   the first account that logs in is pinned for the life of the process.
+2. **One owner per account:** a KU Leuven account can belong to only one MCP user. If you scan your
+   friend's QR with your phone, the login is refused.
 
 ## Run locally
 
@@ -54,8 +81,11 @@ node scripts/call.mjs toledo_list_courses
 node scripts/call.mjs toledo_list_contents '{"course_id":"_12345_1"}'
 ```
 
-Check the HTML-to-text conversion: `npm test`. Set `DEBUG_TOOLS=true` to add
-`toledo_debug_api_get`, a raw GET of any `/learn/api/public` path, useful for exploring new endpoints.
+Check the HTML-to-text conversion: `npm test`. Walk every course through the tools and report
+problems: `MCP_TOKEN=... node scripts/crawl.mjs report.json`.
+
+Set `DEBUG_TOOLS=true` (development only) to add `toledo_debug_api_get`, `toledo_debug_browse` and
+`toledo_debug_fetch` for exploring new endpoints.
 
 ## Run with Docker
 
@@ -68,22 +98,56 @@ The compose file binds to `127.0.0.1:8787`. Put an HTTPS reverse proxy (Caddy, T
 Tunnel) in front and set `PUBLIC_BASE_URL` to that domain, because users open the login page from their
 phone.
 
+## Authentication
+
+The server does not run an OAuth server itself. It maps every request to a **user id** and gives
+each user id its own isolated Toledo session (browser context, login links, saved cookies).
+`AUTH_MODE` picks how the user id is found:
+
+| Mode | User id comes from | Use when |
+| --- | --- | --- |
+| `token` | `MCP_AUTH_TOKENS="me:<token>,friend:<token>"`, sent as `Authorization: Bearer <token>` | Claude Code, simple setups |
+| `header` | A header set by an authenticating proxy (`AUTH_HEADER`, default `x-forwarded-user`) | oauth2-proxy, Traefik forward-auth, agentgateway with claim-to-header |
+| `jwt` | A claim (`AUTH_JWT_CLAIM`, default `sub`) of the bearer JWT. **The signature is not checked:** the gateway in front must validate the token | agentgateway / any gateway doing MCP OAuth |
+| `none` | Always the same user | Local, single-user only |
+
+In `header` and `jwt` mode the server trusts its caller. Make sure it is only reachable through the
+gateway, and optionally set `PROXY_SECRET` so the gateway must also send `x-proxy-secret`.
+
+For OAuth clients like claude.ai the MCP endpoint must advertise its authorization server
+(RFC 9728). If your gateway does not do this, set `OAUTH_AUTHORIZATION_SERVERS` (and optionally
+`OAUTH_RESOURCE`): the server then serves `/.well-known/oauth-protected-resource` and adds
+`resource_metadata` to its 401 responses.
+
+Optional `ACCOUNT_PINS="userId:r0123456"` restricts a user id to one KU Leuven account. By default
+any account may log in under any user id (e.g. a sibling checking their own Toledo through your client);
+sessions of different user ids never mix.
+
+### Behind a gateway (example: agentgateway + authentik)
+
+- Route `https://api.example.com/mcp/toledo` to the container's `/mcp` (agentgateway does the OAuth
+  dance with authentik and validates tokens) and run with `AUTH_MODE=jwt`.
+- Route `https://api.example.com/mcp/toledo/login/*` to the container's `/login/*` **without**
+  authentication: users open it in a phone browser. Each link is random, single-attempt and only
+  shows a QR that the user approves on their own phone.
+- Set `PUBLIC_BASE_URL=https://api.example.com/mcp/toledo` so login links point there.
+
 ## Connect a client
 
-Claude Code:
+Claude Code (token mode):
 
 ```bash
 claude mcp add --transport http toledo https://toledo-mcp.example.com/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-Any client that can send a static `Authorization: Bearer` header works. claude.ai custom connectors
-expect OAuth, which this prototype does not implement yet (see below).
+claude.ai: add a custom connector with the public MCP URL. It discovers the authorization server
+through the protected-resource metadata (from your gateway or `OAUTH_AUTHORIZATION_SERVERS`).
 
 ## Security notes
 
-- The `/mcp` endpoint requires a bearer token. The `/login/<id>` page uses a random id that is
-  rotated for every attempt. It only shows a QR that **you** approve on your own phone.
+- The `/mcp` endpoint requires an identity (see Authentication). The `/login/<id>` page uses a random
+  id that is rotated for every attempt. It only shows a QR that **you** approve on your own phone.
 - Only approve an Authenticator prompt you started yourself. The prompt shows the server's location, not yours.
 - All tools are read-only. Toledo content is returned with a note telling the model to treat it as data
   (prompt-injection mitigation), but treat agent output based on course content with care.
@@ -101,7 +165,6 @@ expect OAuth, which this prototype does not implement yet (see below).
 
 ## Not done yet / next steps
 
-- OAuth 2.1 so claude.ai connectors can use it.
 - Downloading attachments (PDFs, slides) as MCP resources.
 - Grades, calendar, Ultra-specific content (documents with blocks), Kaltura recordings.
 - Tests against recorded API fixtures, and a check that the IdP selectors still match.

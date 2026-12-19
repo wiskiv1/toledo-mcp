@@ -7,20 +7,42 @@ function int(name: string, fallback: number): number {
 }
 
 /**
- * MCP_AUTH_TOKENS="alice:longRandomToken,bob:otherToken"
+ * MCP_AUTH_TOKENS="alice:longRandomToken:r0123456,bob:otherToken"
  * Each token identifies one user; each user gets their own Toledo browser session.
+ * The optional third field pins the user to one KU Leuven account (r/q/u-number):
+ * a QR approved by any other account is rejected.
  */
-function parseTokens(raw: string | undefined): Map<string, string> {
-  const map = new Map<string, string>(); // token -> user
-  for (const pair of (raw ?? '').split(',').map(s => s.trim()).filter(Boolean)) {
-    const idx = pair.indexOf(':');
-    if (idx <= 0) throw new Error('MCP_AUTH_TOKENS entries must look like "user:token"');
-    const user = pair.slice(0, idx);
-    const token = pair.slice(idx + 1);
+function parseTokens(raw: string | undefined) {
+  const tokens = new Map<string, string>(); // token -> user
+  const pins = new Map<string, string>(); // user -> KU Leuven account
+  for (const entry of (raw ?? '').split(',').map(s => s.trim()).filter(Boolean)) {
+    const [user, token, account] = entry.split(':');
+    if (!user || !token) throw new Error('MCP_AUTH_TOKENS entries must look like "user:token" or "user:token:account"');
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(user)) throw new Error(`Invalid user name "${user}" (start with a letter or digit; then letters, digits, _ . -)`);
     if (token.length < 24) throw new Error(`Token for "${user}" is too short (min 24 chars)`);
-    map.set(token, user);
+    if (tokens.has(token)) throw new Error(`Token for "${user}" is used twice`);
+    tokens.set(token, user);
+    if (account) pins.set(user, account.toLowerCase());
   }
-  return map;
+  return { tokens, pins };
+}
+
+const auth = parseTokens(process.env.MCP_AUTH_TOKENS);
+
+/** ACCOUNT_PINS="userId:r0123456,other@example.com:q0001234" (optional, any auth mode). */
+for (const entry of (process.env.ACCOUNT_PINS ?? '').split(',').map(s => s.trim()).filter(Boolean)) {
+  const i = entry.lastIndexOf(':');
+  if (i <= 0) throw new Error('ACCOUNT_PINS entries must look like "user:account"');
+  auth.pins.set(entry.slice(0, i), entry.slice(i + 1).toLowerCase());
+}
+
+export type AuthMode = 'token' | 'header' | 'jwt' | 'none';
+const authMode = (process.env.AUTH_MODE ?? (auth.tokens.size ? 'token' : '')) as AuthMode;
+if (!['token', 'header', 'jwt', 'none'].includes(authMode)) {
+  throw new Error('Set AUTH_MODE to token, header, jwt or none (or set MCP_AUTH_TOKENS for token mode). See README "Authentication".');
+}
+if (authMode === 'token' && auth.tokens.size === 0) {
+  throw new Error('AUTH_MODE=token needs MCP_AUTH_TOKENS. Example: MCP_AUTH_TOKENS="me:$(openssl rand -hex 32)"');
 }
 
 const port = int('PORT', 8787);
@@ -32,7 +54,26 @@ export const config = {
   publicBaseUrl: (process.env.PUBLIC_BASE_URL ?? `http://localhost:${port}`).replace(/\/+$/, ''),
   /** Optional Host-header allowlist (DNS-rebinding protection), comma separated. */
   allowedHosts: process.env.ALLOWED_HOSTS?.split(',').map(s => s.trim()).filter(Boolean),
-  tokens: parseTokens(process.env.MCP_AUTH_TOKENS),
+  /**
+   * How a request is mapped to a user (each user gets an isolated Toledo session):
+   *  token  - static bearer tokens from MCP_AUTH_TOKENS
+   *  header - a trusted header set by an authenticating proxy (AUTH_HEADER)
+   *  jwt    - a claim (AUTH_JWT_CLAIM) of the bearer JWT, which an upstream gateway already
+   *           validated; the signature is NOT checked here
+   *  none   - single user, no authentication (local use only)
+   */
+  authMode,
+  authHeader: (process.env.AUTH_HEADER ?? 'x-forwarded-user').toLowerCase(),
+  authJwtClaim: process.env.AUTH_JWT_CLAIM ?? 'sub',
+  /** Optional shared secret a trusted proxy must send in PROXY_SECRET_HEADER (header/jwt modes). */
+  proxySecret: process.env.PROXY_SECRET || undefined,
+  proxySecretHeader: (process.env.PROXY_SECRET_HEADER ?? 'x-proxy-secret').toLowerCase(),
+  /** Optional: serve /.well-known/oauth-protected-resource pointing at these authorization servers. */
+  oauthAuthorizationServers: process.env.OAUTH_AUTHORIZATION_SERVERS?.split(',').map(s => s.trim()).filter(Boolean),
+  oauthResource: process.env.OAUTH_RESOURCE || undefined,
+  tokens: auth.tokens,
+  /** user -> KU Leuven account the user's Toledo session must belong to (optional). */
+  accountPins: auth.pins,
   /** Blackboard Ultra instance behind Toledo. */
   toledoBaseUrl: (process.env.TOLEDO_BASE_URL ?? 'https://ultra.edu.kuleuven.cloud').replace(/\/+$/, ''),
   headless: (process.env.HEADLESS ?? 'true') !== 'false',
@@ -46,8 +87,10 @@ export const config = {
   rememberDevice: process.env.REMEMBER_DEVICE === 'true',
   /** Expose toledo_debug_api_get (raw GET of any public API path). Development only. */
   debugTools: process.env.DEBUG_TOOLS === 'true',
+  /**
+   * Optional directory where logged-in cookie jars are saved, so a server restart does not
+   * force a new QR scan (while the KU Leuven SSO session lives). Files hold live session
+   * cookies: keep the directory private. Deleted on logout and idle timeout.
+   */
+  persistDir: process.env.PERSIST_SESSIONS_DIR || undefined,
 };
-
-if (config.tokens.size === 0) {
-  throw new Error('MCP_AUTH_TOKENS is not set. Example: MCP_AUTH_TOKENS="me:$(openssl rand -hex 32)"');
-}

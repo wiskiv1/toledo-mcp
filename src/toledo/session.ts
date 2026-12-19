@@ -1,4 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmod, mkdir, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
 import { chromium, type APIResponse, type Browser, type BrowserContext, type Page } from 'playwright';
 import { config } from '../config.js';
 import { log } from '../log.js';
@@ -44,6 +46,9 @@ const SEL = {
   openModal: '.modal.show',
 };
 
+const KULOKET_ORIGIN = 'https://webwsp.aps.kuleuven.be';
+const KULOKET_TIMETABLE_PATH = '/sap/opu/odata/sap/ZC_EP_SCHEDULE_SRV/';
+
 export type SessionState =
   | 'idle'           // nothing started yet
   | 'starting'       // browser is driving towards the QR screen
@@ -76,6 +81,8 @@ export interface QrSnapshot {
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+const fileExists = (p: string) => stat(p).then(() => true, () => false);
+
 export class ToledoSession {
   state: SessionState = 'idle';
   lastError?: string;
@@ -96,7 +103,32 @@ export class ToledoSession {
   private waiters: Array<() => void> = [];
   private lock: Promise<unknown> = Promise.resolve();
 
-  constructor(readonly userKey: string) {}
+  private readonly storagePath?: string;
+
+  constructor(readonly userKey: string) {
+    // User ids can be emails or JWT subjects: hash them into a safe, fixed-length file name.
+    const fileId = createHash('sha256').update(userKey).digest('hex').slice(0, 32);
+    this.storagePath = config.persistDir ? path.join(config.persistDir, `${fileId}.json`) : undefined;
+  }
+
+  /** Bring back a persisted login (cookie jar on disk) without a QR. */
+  restore(): Promise<boolean> {
+    return this.exclusive(async () => {
+      if (this.state !== 'idle' || !this.storagePath || !(await fileExists(this.storagePath))) return false;
+      try {
+        await this.ensurePage();
+        if (await this.probeAuth()) {
+          await this.onAuthenticated();
+          return (this.state as SessionState) === 'authenticated';
+        }
+        log.info(`[${this.userKey}] persisted session no longer valid`);
+        await this.context?.clearCookies();
+      } catch (err) {
+        log.warn(`[${this.userKey}] restore failed: ${errMsg(err)}`);
+      }
+      return false;
+    });
+  }
 
   // ------------------------------------------------------------------ public
 
@@ -185,8 +217,124 @@ export class ToledoSession {
     return (await res.json()) as T;
   }
 
-  async close(reason: string, opts: { logout?: boolean } = {}): Promise<void> {
+  /**
+   * Development only (DEBUG_TOOLS): open a KU Leuven URL in a scratch tab of this user's
+   * context and report what loaded, including JSON XHR responses. Used to discover endpoints.
+   */
+  async debugBrowse(url: string, waitMs = 6000) {
+    const host = new URL(url).hostname;
+    if (!/(^|\.)(kuleuven\.(be|cloud)|kuloket\.be)$/.test(host)) throw new Error('debugBrowse only opens KU Leuven URLs');
+    if (!this.context) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    const page = await this.context.newPage();
+    const json: Array<{ method: string; url: string; status: number; body: string }> = [];
+    page.on('response', async r => {
+      const ct = r.headers()['content-type'] ?? '';
+      if (!/json/.test(ct) && !/\/sap\/opu\/|\$batch/.test(r.url())) return;
+      const body = await r.text().catch(() => '');
+      json.push({ method: r.request().method(), url: r.url(), status: r.status(), body: body.slice(0, 6000) });
+    });
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await page.waitForTimeout(waitMs);
+      const text = (await page.locator('body').innerText().catch(() => '')).slice(0, 4000);
+      const links = await page.evaluate(() =>
+        [...document.querySelectorAll('a[href]')].slice(0, 80).map(a => `${(a as HTMLAnchorElement).innerText.trim().slice(0, 60)} -> ${(a as HTMLAnchorElement).href}`),
+      );
+      return { finalUrl: page.url(), title: await page.title(), text, links, json: json.slice(0, 40) };
+    } finally {
+      await page.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Download a file from the Toledo origin (API download endpoints or /bbcswebdav/ links)
+   * with this user's cookies. Redirects are followed; size is capped.
+   */
+  async download(pathOrUrl: string, maxBytes: number): Promise<Buffer> {
+    if (this.state !== 'authenticated' || !this.context) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    const origin = new URL(config.toledoBaseUrl).origin;
+    const url = new URL(pathOrUrl, origin);
+    if (url.origin !== origin) throw new Error('refusing to download from outside Toledo');
+    const get = () => this.context!.request.get(url.toString(), { failOnStatusCode: false, timeout: 120_000, maxRedirects: 10 });
+    const authLost = (r: APIResponse) => r.status() === 401 || /idp\.kuleuven\.be|auth-saml|webapps\/login/.test(r.url());
+    let res = await get();
+    if (authLost(res)) {
+      if (await this.silentReauth()) res = await get();
+      if (authLost(res)) {
+        this.markExpired('Toledo session expired');
+        throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+      }
+    }
+    if (!res.ok()) throw new ToledoApiError(res.status(), `download failed with HTTP ${res.status()}`);
+    const declared = Number(res.headers()['content-length'] ?? 0);
+    if (declared > maxBytes) throw new ToledoApiError(413, `file is ${Math.round(declared / 1e6)} MB, above the ${Math.round(maxBytes / 1e6)} MB limit; open it in Toledo`);
+    const body = await res.body();
+    if (body.length > maxBytes) throw new ToledoApiError(413, `file is above the ${Math.round(maxBytes / 1e6)} MB limit; open it in Toledo`);
+    return body;
+  }
+
+  /**
+   * GET from KU Loket's lecture-timetable OData service, and nothing else in KU Loket:
+   * the path allowlist keeps the ISP, IER (exams), finances, etc. out of reach.
+   * Establishes the KU Loket session through SSO on first use.
+   */
+  async kuloketTimetableGet(pathAndQuery: string): Promise<any> {
+    if (this.state !== 'authenticated' || !this.context) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    if (!pathAndQuery.startsWith(KULOKET_TIMETABLE_PATH) || pathAndQuery.includes('..') || pathAndQuery.includes('$batch')) {
+      throw new Error('only the KU Loket timetable service may be queried');
+    }
+    const url = KULOKET_ORIGIN + pathAndQuery;
+    const get = () => this.context!.request.get(url, { failOnStatusCode: false, timeout: 30_000, maxRedirects: 0, headers: { Accept: 'application/json' } });
+    const ok = (r: APIResponse) => r.status() === 200 && /json/.test(r.headers()['content-type'] ?? '');
+    let res = await get();
+    if (!ok(res)) res = await this.kuloketSso(get, ok);
+    if (!ok(res)) throw new ToledoApiError(res.status(), `KU Loket timetable returned HTTP ${res.status()} (${res.headers()['content-type'] ?? 'no content type'})`);
+    // SAP sometimes sends Latin-1 while declaring UTF-8.
+    const bytes = await res.body();
+    let txt = bytes.toString('utf8');
+    if (txt.includes('\uFFFD')) txt = bytes.toString('latin1');
+    return JSON.parse(txt);
+  }
+
+  /**
+   * Open KU Loket in a scratch tab so SAML SSO (still-valid IdP session) sets its cookies,
+   * retrying the request until it succeeds or ~30 s pass.
+   */
+  private kuloketSso(get: () => Promise<APIResponse>, ok: (r: APIResponse) => boolean): Promise<APIResponse> {
+    return this.exclusive(async () => {
+      const page = await this.context!.newPage();
+      try {
+        await page.goto(`${KULOKET_ORIGIN}/sap/bc/ui2/flp`, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+        const deadline = Date.now() + 30_000;
+        let res = await get();
+        while (!ok(res) && Date.now() < deadline) {
+          if (await page.locator(SEL.authenticatorLogin).isVisible().catch(() => false)) {
+            this.markExpired('KU Leuven SSO session expired');
+            throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+          }
+          await sleep(1000);
+          res = await get();
+        }
+        return res;
+      } finally {
+        await page.close().catch(() => {});
+      }
+    });
+  }
+
+  /** Development only (DEBUG_TOOLS): GET a KU Leuven URL with this user's cookies. */
+  async debugFetch(url: string, maxChars = 400_000) {
+    const host = new URL(url).hostname;
+    if (!/(^|\.)(kuleuven\.(be|cloud)|kuloket\.be)$/.test(host)) throw new Error('debugFetch only opens KU Leuven URLs');
+    if (!this.context) throw new NotAuthenticatedError(this.notAuthenticatedMessage());
+    const res = await this.context.request.get(url, { failOnStatusCode: false, timeout: 30_000, headers: { Accept: 'application/json, */*' } });
+    const body = await res.text().catch(() => '');
+    return { status: res.status(), url: res.url(), contentType: res.headers()['content-type'], length: body.length, body: body.slice(0, maxChars) };
+  }
+
+  async close(reason: string, opts: { logout?: boolean; keepPersisted?: boolean } = {}): Promise<void> {
     if (this.state === 'closed') return;
+    if (this.storagePath && !opts.keepPersisted) await rm(this.storagePath, { force: true }).catch(() => {});
     log.info(`[${this.userKey}] closing session: ${reason}`);
     this.stopPolling();
     this.stopKeepalive();
@@ -240,7 +388,9 @@ export class ToledoSession {
   private async ensurePage(): Promise<Page> {
     if (!this.context || !this.context.browser()?.isConnected()) {
       const browser = await getBrowser();
+      const persisted = this.storagePath && (await fileExists(this.storagePath)) ? this.storagePath : undefined;
       this.context = await browser.newContext({
+        storageState: persisted,
         locale: 'nl-BE',
         timezoneId: 'Europe/Brussels',
         viewport: { width: 1280, height: 900 },
@@ -362,6 +512,16 @@ export class ToledoSession {
     const me = await this.rawGet('/v1/users/me');
     if (!me.ok()) throw new Error(`users/me returned ${me.status()}`);
     const data: any = await me.json();
+    const account = String(data.userName ?? '').toLowerCase();
+    const pinned = config.accountPins.get(this.userKey);
+    if (pinned && account !== pinned) {
+      // Optional pin (ACCOUNT_PINS): this MCP user may only use one specific KU Leuven account.
+      log.warn(`[${this.userKey}] login by an account other than the pinned one rejected`);
+      await this.context?.clearCookies().catch(() => {});
+      if (this.storagePath) await rm(this.storagePath, { force: true }).catch(() => {});
+      this.fail('the QR was approved by a different KU Leuven account than the one this user is pinned to');
+      return;
+    }
     this.user = {
       id: data.id,
       userName: data.userName,
@@ -372,6 +532,7 @@ export class ToledoSession {
     this.lastError = undefined;
     this.setState('authenticated');
     this.startKeepalive();
+    await this.persist();
     log.info(`[${this.userKey}] authenticated as ${this.user.userName ?? this.user.id}`);
     // Park the tab: the Ultra SPA burns CPU and we only need the cookies.
     await this.page?.goto('about:blank').catch(() => {});
@@ -434,6 +595,7 @@ export class ToledoSession {
       try {
         const res = await this.rawGet('/v1/users/me');
         if (isAuthFailure(res) && !(await this.silentReauth())) this.markExpired('Toledo session expired (keepalive)');
+        else await this.persist();
       } catch (err) {
         log.warn(`[${this.userKey}] keepalive error: ${errMsg(err)}`);
       }
@@ -441,6 +603,18 @@ export class ToledoSession {
   }
 
   // ------------------------------------------------------------------- utils
+
+  /** Save the cookie jar if PERSIST_SESSIONS_DIR is set (0600, user-only). */
+  private async persist(): Promise<void> {
+    if (!this.storagePath || !this.context || this.state !== 'authenticated') return;
+    try {
+      await mkdir(path.dirname(this.storagePath), { recursive: true, mode: 0o700 });
+      await this.context.storageState({ path: this.storagePath });
+      await chmod(this.storagePath, 0o600).catch(() => {});
+    } catch (err) {
+      log.warn(`[${this.userKey}] could not persist session: ${errMsg(err)}`);
+    }
+  }
 
   private loginTimedOut(): boolean {
     return Date.now() - this.loginStartedAt > config.loginTimeoutMs;

@@ -40,7 +40,8 @@ export function loginPage(loginId: string, nonce: string): string {
 </main>
 <script nonce="${nonce}">
 (() => {
-  const base = '/login/${id}';
+  // Relative to /…/login/<id>, so the page also works behind a path-prefixing proxy.
+  const base = '${id}';
   const $ = (i) => document.getElementById(i);
   let qrVersion = -1, stopped = false;
   function show(section) {

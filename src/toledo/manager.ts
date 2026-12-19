@@ -42,7 +42,7 @@ export class SessionManager {
 
   async closeAll(): Promise<void> {
     clearInterval(this.sweeper);
-    await Promise.all([...this.sessions.values()].map(s => s.close('server shutdown')));
+    await Promise.all([...this.sessions.values()].map(s => s.close('server shutdown', { keepPersisted: true })));
     this.sessions.clear();
     await closeBrowser();
   }

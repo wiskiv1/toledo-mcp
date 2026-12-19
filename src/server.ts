@@ -14,6 +14,7 @@ const app = createMcpExpressApp({ host: config.host, allowedHosts: config.allowe
 app.disable('x-powered-by');
 
 // ----------------------------------------------------------------- auth
+// Every request is mapped to a user id; each user id gets its own isolated Toledo session.
 
 const sha = (s: string) => createHash('sha256').update(s).digest();
 const tokenHashes = [...config.tokens].map(([token, user]) => ({ hash: sha(token), user }));
@@ -25,11 +26,54 @@ function userForToken(token: string): string | undefined {
   return match;
 }
 
-function requireBearer(req: Request, res: Response, next: NextFunction) {
-  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '');
-  const user = m ? userForToken(m[1].trim()) : undefined;
-  if (!user) {
-    res.status(401).set('WWW-Authenticate', 'Bearer realm="toledo-mcp"').json({
+function header(req: Request, name: string): string | undefined {
+  const v = req.headers[name];
+  return (Array.isArray(v) ? v[0] : v)?.trim() || undefined;
+}
+
+function bearer(req: Request): string | undefined {
+  return /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]?.trim();
+}
+
+/** Claim from a JWT that an upstream gateway already validated (signature not checked here). */
+function jwtClaim(token: string, claim: string): string | undefined {
+  const part = token.split('.')[1];
+  if (!part) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    const v = payload?.[claim];
+    return typeof v === 'string' || typeof v === 'number' ? String(v) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveUser(req: Request): string | undefined {
+  if (config.proxySecret && (config.authMode === 'header' || config.authMode === 'jwt')) {
+    const got = sha(header(req, config.proxySecretHeader) ?? '');
+    if (!timingSafeEqual(got, sha(config.proxySecret))) return undefined;
+  }
+  switch (config.authMode) {
+    case 'token': {
+      const t = bearer(req);
+      return t ? userForToken(t) : undefined;
+    }
+    case 'header':
+      return header(req, config.authHeader);
+    case 'jwt': {
+      const t = bearer(req);
+      return t ? jwtClaim(t, config.authJwtClaim) : undefined;
+    }
+    case 'none':
+      return 'default';
+  }
+}
+
+function requireUser(req: Request, res: Response, next: NextFunction) {
+  const user = resolveUser(req);
+  if (!user || user.length > 256) {
+    const meta = config.oauthAuthorizationServers ? `, resource_metadata="${config.publicBaseUrl}/.well-known/oauth-protected-resource"` : '';
+    res.status(401).set('WWW-Authenticate', `Bearer realm="toledo-mcp"${meta}`).json({
       jsonrpc: '2.0',
       error: { code: -32001, message: 'Unauthorized' },
       id: null,
@@ -40,11 +84,22 @@ function requireBearer(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+// Optional OAuth protected-resource metadata (RFC 9728), for setups where the gateway does not serve it.
+if (config.oauthAuthorizationServers) {
+  app.get('/.well-known/oauth-protected-resource', (_req, res) => {
+    res.json({
+      resource: config.oauthResource ?? `${config.publicBaseUrl}/mcp`,
+      authorization_servers: config.oauthAuthorizationServers,
+      bearer_methods_supported: ['header'],
+    });
+  });
+}
+
 // ----------------------------------------------------------------- MCP (stateless Streamable HTTP)
 // The Toledo session is keyed by the authenticated user, not by the MCP
 // connection, so each request gets a fresh, cheap McpServer + transport.
 
-app.post('/mcp', requireBearer, async (req: Request, res: Response) => {
+app.post('/mcp', requireUser, async (req: Request, res: Response) => {
   const server = buildMcpServer(res.locals.user as string, sessions);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
@@ -63,8 +118,8 @@ app.post('/mcp', requireBearer, async (req: Request, res: Response) => {
 const methodNotAllowed = (_req: Request, res: Response) => {
   res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed (stateless server)' }, id: null });
 };
-app.get('/mcp', requireBearer, methodNotAllowed);
-app.delete('/mcp', requireBearer, methodNotAllowed);
+app.get('/mcp', requireUser, methodNotAllowed);
+app.delete('/mcp', requireUser, methodNotAllowed);
 
 // ----------------------------------------------------------------- QR login page
 // The unguessable login id in the URL is the only credential: it shows a QR
@@ -126,7 +181,7 @@ app.get('/healthz', (_req, res) => {
 
 const httpServer = app.listen(config.port, config.host, () => {
   log.info(`toledo-mcp listening on ${config.host}:${config.port} (public URL ${config.publicBaseUrl})`);
-  log.info(`users: ${[...new Set(config.tokens.values())].join(', ')}`);
+  log.info(`auth mode: ${config.authMode}${config.authMode === 'token' ? ` (users: ${[...new Set(config.tokens.values())].join(', ')})` : ''}`);
 });
 
 let shuttingDown = false;
