@@ -132,6 +132,15 @@ sessions of different user ids never mix.
   shows a QR that the user approves on their own phone.
 - Set `PUBLIC_BASE_URL=https://api.example.com/mcp/toledo` so login links point there.
 
+## In-chat login (MCP Apps)
+
+In clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps) (claude.ai,
+Claude Desktop, ChatGPT, VS Code Copilot, ...), `toledo_login_start` also renders a small login view in
+the chat: the live QR code, a button that opens the KU Leuven Authenticator on the same phone, and a
+confirmation once the login succeeds. The view runs in the client's sandbox without network access and
+refreshes through the app-only `toledo_login_qr` tool. Other clients get the same link and QR image as
+before.
+
 ## Connect a client
 
 Claude Code (token mode):
