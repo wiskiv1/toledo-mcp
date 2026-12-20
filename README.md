@@ -108,11 +108,30 @@ each user id its own isolated Toledo session (browser context, login links, save
 | --- | --- | --- |
 | `token` | `MCP_AUTH_TOKENS="me:<token>,friend:<token>"`, sent as `Authorization: Bearer <token>` | Claude Code, simple setups |
 | `header` | A header set by an authenticating proxy (`AUTH_HEADER`, default `x-forwarded-user`) | oauth2-proxy, Traefik forward-auth, agentgateway with claim-to-header |
-| `jwt` | A claim (`AUTH_JWT_CLAIM`, default `sub`) of the bearer JWT. **The signature is not checked:** the gateway in front must validate the token | agentgateway / any gateway doing MCP OAuth |
+| `jwt` | A claim (`AUTH_JWT_CLAIM`, default `sub`) of the bearer JWT, after the server verified it (see below) | agentgateway / any gateway doing MCP OAuth |
 | `none` | Always the same user | Local, single-user only |
 
-In `header` and `jwt` mode the server trusts its caller. Make sure it is only reachable through the
-gateway, and optionally set `PROXY_SECRET` so the gateway must also send `x-proxy-secret`.
+In `jwt` mode the server checks every token itself, so a made-up token is rejected even if something
+other than the gateway can reach the container:
+
+- the **signature**, against the public keys the issuer publishes (JWKS). The keys are fetched once,
+  cached, and fetched again when a token names a key the server does not know (key rotation);
+- the **issuer** (`iss`) must equal `JWT_ISSUER`;
+- the **audience** (`aud`) must contain one of `JWT_AUDIENCE` (your OAuth client ID);
+- the **expiry** (`exp`) must be present and not passed (30 s clock tolerance).
+
+The JWKS URL is found through the issuer's OpenID discovery document
+(`<JWT_ISSUER>/.well-known/openid-configuration`); set `JWT_JWKS_URL` to skip discovery. For authentik:
+
+```bash
+AUTH_MODE=jwt
+JWT_ISSUER=https://auth.example.com/application/o/toledo-mcp/   # the provider's "Issuer", trailing slash included
+JWT_AUDIENCE=<client ID of the authentik provider>
+# JWT_JWKS_URL=https://auth.example.com/application/o/toledo-mcp/jwks/
+```
+
+In `header` mode the server trusts its caller. Make sure it is only reachable through the proxy, and
+optionally set `PROXY_SECRET` so the proxy must also send `x-proxy-secret` (also works in `jwt` mode).
 
 For OAuth clients like claude.ai the MCP endpoint must advertise its authorization server
 (RFC 9728). If your gateway does not do this, set `OAUTH_AUTHORIZATION_SERVERS` (and optionally
@@ -126,7 +145,8 @@ sessions of different user ids never mix.
 ### Behind a gateway (example: agentgateway + authentik)
 
 - Route `https://api.example.com/mcp/toledo` to the container's `/mcp` (agentgateway does the OAuth
-  dance with authentik and validates tokens) and run with `AUTH_MODE=jwt`.
+  dance with authentik) and run with `AUTH_MODE=jwt`, `JWT_ISSUER` and `JWT_AUDIENCE`. The gateway
+  passes the token through unchanged, and the server validates it again.
 - Route `https://api.example.com/mcp/toledo/login/*` to the container's `/login/*` **without**
   authentication: users open it in a phone browser. Each link is random, single-attempt and only
   shows a QR that the user approves on their own phone.

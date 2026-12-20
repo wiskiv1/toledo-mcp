@@ -45,6 +45,15 @@ if (authMode === 'token' && auth.tokens.size === 0) {
   throw new Error('AUTH_MODE=token needs MCP_AUTH_TOKENS. Example: MCP_AUTH_TOKENS="me:$(openssl rand -hex 32)"');
 }
 
+const list = (raw: string | undefined) => raw?.split(',').map(s => s.trim()).filter(Boolean);
+const jwtIssuer = process.env.JWT_ISSUER || undefined;
+const jwtAudience = list(process.env.JWT_AUDIENCE);
+if (authMode === 'jwt' && (!jwtIssuer || !jwtAudience?.length)) {
+  throw new Error(
+    'AUTH_MODE=jwt needs JWT_ISSUER (e.g. https://auth.example.com/application/o/toledo-mcp/) and JWT_AUDIENCE (your OAuth client ID). See README "Authentication".',
+  );
+}
+
 const port = int('PORT', 8787);
 
 export const config = {
@@ -58,13 +67,21 @@ export const config = {
    * How a request is mapped to a user (each user gets an isolated Toledo session):
    *  token  - static bearer tokens from MCP_AUTH_TOKENS
    *  header - a trusted header set by an authenticating proxy (AUTH_HEADER)
-   *  jwt    - a claim (AUTH_JWT_CLAIM) of the bearer JWT, which an upstream gateway already
-   *           validated; the signature is NOT checked here
+   *  jwt    - a claim (AUTH_JWT_CLAIM) of the bearer JWT; signature (JWKS), issuer, audience
+   *           and expiry are verified here
    *  none   - single user, no authentication (local use only)
    */
   authMode,
   authHeader: (process.env.AUTH_HEADER ?? 'x-forwarded-user').toLowerCase(),
   authJwtClaim: process.env.AUTH_JWT_CLAIM ?? 'sub',
+  /** jwt mode: required `iss` of tokens; also where the JWKS is discovered (OpenID configuration). */
+  jwtIssuer,
+  /** jwt mode: accepted `aud` values (the OAuth client ID), comma separated. */
+  jwtAudience,
+  /** jwt mode, optional: JWKS URL, if it should not be discovered from the issuer. */
+  jwtJwksUrl: process.env.JWT_JWKS_URL || undefined,
+  /** jwt mode, optional: accepted signing algorithms, e.g. RS256,ES256 (default: any asymmetric). */
+  jwtAlgorithms: list(process.env.JWT_ALGORITHMS),
   /** Optional shared secret a trusted proxy must send in PROXY_SECRET_HEADER (header/jwt modes). */
   proxySecret: process.env.PROXY_SECRET || undefined,
   proxySecretHeader: (process.env.PROXY_SECRET_HEADER ?? 'x-proxy-secret').toLowerCase(),

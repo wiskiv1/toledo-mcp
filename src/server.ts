@@ -3,6 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { config } from './config.js';
+import { verifiedJwtUser, warmUpJwks } from './jwt.js';
 import { log } from './log.js';
 import { loginPage } from './loginPage.js';
 import { buildMcpServer } from './mcp/tools.js';
@@ -35,20 +36,7 @@ function bearer(req: Request): string | undefined {
   return /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]?.trim();
 }
 
-/** Claim from a JWT that an upstream gateway already validated (signature not checked here). */
-function jwtClaim(token: string, claim: string): string | undefined {
-  const part = token.split('.')[1];
-  if (!part) return undefined;
-  try {
-    const payload = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
-    const v = payload?.[claim];
-    return typeof v === 'string' || typeof v === 'number' ? String(v) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function resolveUser(req: Request): string | undefined {
+async function resolveUser(req: Request): Promise<string | undefined> {
   if (config.proxySecret && (config.authMode === 'header' || config.authMode === 'jwt')) {
     const got = sha(header(req, config.proxySecretHeader) ?? '');
     if (!timingSafeEqual(got, sha(config.proxySecret))) return undefined;
@@ -62,15 +50,15 @@ function resolveUser(req: Request): string | undefined {
       return header(req, config.authHeader);
     case 'jwt': {
       const t = bearer(req);
-      return t ? jwtClaim(t, config.authJwtClaim) : undefined;
+      return t ? verifiedJwtUser(t) : undefined;
     }
     case 'none':
       return 'default';
   }
 }
 
-function requireUser(req: Request, res: Response, next: NextFunction) {
-  const user = resolveUser(req);
+async function requireUser(req: Request, res: Response, next: NextFunction) {
+  const user = await resolveUser(req);
   if (!user || user.length > 256) {
     const meta = config.oauthAuthorizationServers ? `, resource_metadata="${config.publicBaseUrl}/.well-known/oauth-protected-resource"` : '';
     res.status(401).set('WWW-Authenticate', `Bearer realm="toledo-mcp"${meta}`).json({
@@ -182,6 +170,7 @@ app.get('/healthz', (_req, res) => {
 const httpServer = app.listen(config.port, config.host, () => {
   log.info(`toledo-mcp listening on ${config.host}:${config.port} (public URL ${config.publicBaseUrl})`);
   log.info(`auth mode: ${config.authMode}${config.authMode === 'token' ? ` (users: ${[...new Set(config.tokens.values())].join(', ')})` : ''}`);
+  if (config.authMode === 'jwt') warmUpJwks();
 });
 
 let shuttingDown = false;
