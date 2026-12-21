@@ -120,7 +120,7 @@ export function loginAppHtml(): string {
 
   async function poll() {
     try {
-      const res = await app.callServerTool({ name: 'toledo_login_qr', arguments: { known_version: qrVersion } });
+      const res = await app.callServerTool({ name: 'login_qr', arguments: { known_version: qrVersion } });
       render(res.structuredContent);
     } catch (e) { console.warn('toledo-login: refresh failed', e && e.message); }
   }
@@ -149,7 +149,7 @@ export function loginAppHtml(): string {
   };
   $('retry').onclick = async () => {
     finished = false; qrVersion = -1; show('loading');
-    try { await app.callServerTool({ name: 'toledo_login_start', arguments: {} }); } catch (e) {}
+    try { await app.callServerTool({ name: 'login_start', arguments: {} }); } catch (e) {}
     start();
   };
 

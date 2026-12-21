@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Tiny MCP client for testing: node scripts/call.mjs <tool> [jsonArgs]
 //   node scripts/call.mjs list                      -> list tools
-//   node scripts/call.mjs toledo_login_start
-//   node scripts/call.mjs toledo_list_contents '{"course_id":"_123_1"}'
+//   node scripts/call.mjs login_start
+//   node scripts/call.mjs list_contents '{"course_id":"_123_1"}'
 // Env: MCP_URL (default http://localhost:8787/mcp), MCP_TOKEN (required)
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';

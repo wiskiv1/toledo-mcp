@@ -28,7 +28,7 @@ export async function downloadAttachment(s: ToledoSession, courseId: string, con
 
 /**
  * Download a file embedded in an Ultra document body. `fileRef` is the "xid-..." id shown in
- * toledo_get_content; the signed URL is looked up fresh from the item's HTML (signatures expire).
+ * get_content; the signed URL is looked up fresh from the item's HTML (signatures expire).
  */
 export async function downloadEmbedded(s: ToledoSession, courseId: string, contentId: string, fileRef: string): Promise<DownloadedFile> {
   if (!/^xid-\d+_\d+$/.test(fileRef)) throw new ToledoApiError(400, `file_ref must look like "xid-12345_1", got "${fileRef}"`);
@@ -65,7 +65,7 @@ export async function downloadEmbedded(s: ToledoSession, courseId: string, conte
 /** Videos are watched in Toledo: never download them (they are often hundreds of MB). */
 function refuseVideo(name: string, mime: string | undefined): void {
   if (/^(video|audio)\//.test(mime ?? '') || /\.(mp4|mov|m4v|webm|mkv|avi|mp3|m4a)$/i.test(name)) {
-    throw new ToledoApiError(415, `${name} is a video/audio file: watch it in Toledo (use the item's toledoUrl from toledo_get_content).`);
+    throw new ToledoApiError(415, `${name} is a video/audio file: watch it in Toledo (use the item's toledoUrl from get_content).`);
   }
 }
 

@@ -373,13 +373,13 @@ export class ToledoSession {
     switch (this.state) {
       case 'starting':
       case 'awaiting_scan':
-        return `Login in progress: the user still has to approve it at ${this.loginUrl}. Call toledo_login_status with wait_seconds to wait.`;
+        return `Login in progress: the user still has to approve it at ${this.loginUrl}. Call login_status with wait_seconds to wait.`;
       case 'expired':
-        return 'The Toledo session expired. Call toledo_login_start to log in again (a new QR scan is needed).';
+        return 'The Toledo session expired. Call login_start to log in again (a new QR scan is needed).';
       case 'login_failed':
-        return `The last login attempt failed (${this.lastError}). Call toledo_login_start to try again.`;
+        return `The last login attempt failed (${this.lastError}). Call login_start to try again.`;
       default:
-        return 'Not logged in to Toledo. Call toledo_login_start first.';
+        return 'Not logged in to Toledo. Call login_start first.';
     }
   }
 

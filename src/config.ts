@@ -102,7 +102,7 @@ export const config = {
   loginTimeoutMs: int('LOGIN_TIMEOUT_MINUTES', 5) * 60_000,
   /** Tick "remember this device" on the IdP page (per KU Leuven FAQ it only changes the push type). */
   rememberDevice: process.env.REMEMBER_DEVICE === 'true',
-  /** Expose toledo_debug_api_get (raw GET of any public API path). Development only. */
+  /** Expose debug_api_get (raw GET of any public API path). Development only. */
   debugTools: process.env.DEBUG_TOOLS === 'true',
   /**
    * Optional directory where logged-in cookie jars are saved, so a server restart does not

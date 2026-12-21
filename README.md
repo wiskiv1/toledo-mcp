@@ -25,29 +25,29 @@ The KU Loket access is hard-limited to the timetable OData service (`ZC_EP_SCHED
 
 | Tool | What it does |
 | --- | --- |
-| `toledo_login_start` | Starts a QR login and returns the login-page link (plus the QR image). Says so if you are already logged in. |
-| `toledo_login_status` | Session state; `wait_seconds` (max 55) blocks until a pending login finishes. |
-| `toledo_list_courses` | Your courses, most recently accessed first. Optional `query`, `include_unavailable`. |
-| `toledo_get_course` | One course's details. |
-| `toledo_list_contents` | A course's content tree, one level at a time. Each item has a `kind` (folder, document, file, link, course link, video, video gallery, assignment, external tool) and a `toledoUrl` deep link. |
-| `toledo_get_content` | One item: text (Ultra document text inlined), attachments, embedded files (`file_ref`), assignment instructions and due date, course-link targets. |
-| `toledo_read_file` | Download a file (attachment or embedded) and return its text (PDF, PPTX, DOCX, XLSX, plain text) or the raw file as an MCP resource. |
-| `toledo_find` | Search a whole course by text and/or kind (e.g. all videos, all assignments). |
-| `toledo_list_announcements` | One course's announcements, or the newest across all courses. |
-| `toledo_calendar` | Deadlines and course events from the Toledo calendar. |
+| `login_start` | Starts a QR login and returns the login-page link (plus the QR image). Says so if you are already logged in. |
+| `login_status` | Session state; `wait_seconds` (max 55) blocks until a pending login finishes. |
+| `list_courses` | Your courses, most recently accessed first. Optional `query`, `include_unavailable`. |
+| `get_course` | One course's details. |
+| `list_contents` | A course's content tree, one level at a time. Each item has a `kind` (folder, document, file, link, course link, video, video gallery, assignment, external tool) and a `toledoUrl` deep link. |
+| `get_content` | One item: text (Ultra document text inlined), attachments, embedded files (`file_ref`), assignment instructions and due date, course-link targets. |
+| `read_file` | Download a file (attachment or embedded) and return its text (PDF, PPTX, DOCX, XLSX, plain text) or the raw file as an MCP resource. |
+| `find` | Search a whole course by text and/or kind (e.g. all videos, all assignments). |
+| `list_announcements` | One course's announcements, or the newest across all courses. |
+| `calendar` | Deadlines and course events from the Toledo calendar. |
 | `kuleuven_timetable` | Lecture timetable (uurrooster) from KU Loket, without exams. |
-| `toledo_logout` | Ends the session and closes its browser. |
+| `logout` | Ends the session and closes its browser. |
 
 ## Session rules
 
 - **One Toledo session per user (bearer token), not per MCP connection.** Reconnecting or starting
   a new chat reuses the login instead of asking for a new QR scan.
 - **Idle timeout:** the session and its browser context close after `IDLE_TIMEOUT_MINUTES` (default 30)
-  without a tool call. `toledo_logout` closes it immediately.
+  without a tool call. `logout` closes it immediately.
 - **Keepalive:** while logged in, the server pings `/users/me` every `KEEPALIVE_MINUTES` (default 5).
 - **Silent re-login:** if Blackboard's own session lapses, the server replays SAML in the same
   browser. That works without a QR for as long as the KU Leuven IdP session lives (4 to 12 hours, tied to
-  the server's IP). After that, the tools return "session expired, call `toledo_login_start`".
+  the server's IP). After that, the tools return "session expired, call `login_start`".
 - By default nothing is written to disk and restarting logs everyone out. With `PERSIST_SESSIONS_DIR`
   set, each user's cookie jar is saved there (mode 0600) so a restart does not need a new scan while
   the SSO session lives. The file is deleted on logout and on idle timeout.
@@ -75,17 +75,17 @@ Try it with the bundled CLI client:
 ```bash
 export MCP_TOKEN=<the token you set>
 node scripts/call.mjs list
-node scripts/call.mjs toledo_login_start          # open the printed link and scan
-node scripts/call.mjs toledo_login_status '{"wait_seconds":45}'
-node scripts/call.mjs toledo_list_courses
-node scripts/call.mjs toledo_list_contents '{"course_id":"_12345_1"}'
+node scripts/call.mjs login_start          # open the printed link and scan
+node scripts/call.mjs login_status '{"wait_seconds":45}'
+node scripts/call.mjs list_courses
+node scripts/call.mjs list_contents '{"course_id":"_12345_1"}'
 ```
 
 Check the HTML-to-text conversion: `npm test`. Walk every course through the tools and report
 problems: `MCP_TOKEN=... node scripts/crawl.mjs report.json`.
 
-Set `DEBUG_TOOLS=true` (development only) to add `toledo_debug_api_get`, `toledo_debug_browse` and
-`toledo_debug_fetch` for exploring new endpoints.
+Set `DEBUG_TOOLS=true` (development only) to add `debug_api_get`, `debug_browse` and
+`debug_fetch` for exploring new endpoints.
 
 ## Run with Docker
 
@@ -155,10 +155,10 @@ sessions of different user ids never mix.
 ## In-chat login (MCP Apps)
 
 In clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps) (claude.ai,
-Claude Desktop, ChatGPT, VS Code Copilot, ...), `toledo_login_start` also renders a small login view in
+Claude Desktop, ChatGPT, VS Code Copilot, ...), `login_start` also renders a small login view in
 the chat: the live QR code, a button that opens the KU Leuven Authenticator on the same phone, and a
 confirmation once the login succeeds. The view runs in the client's sandbox without network access and
-refreshes through the app-only `toledo_login_qr` tool. Other clients get the same link and QR image as
+refreshes through the app-only `login_qr` tool. Other clients get the same link and QR image as
 before.
 
 ## Connect a client

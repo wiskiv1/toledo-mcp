@@ -1,6 +1,6 @@
 {
   "name": "toledo-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MCP server that lets an AI agent browse KU Leuven Toledo courses through a headless browser session the user approves with a QR scan.",
   "main": "dist/server.js",
   "scripts": {

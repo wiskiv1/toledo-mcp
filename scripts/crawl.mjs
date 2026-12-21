@@ -30,7 +30,7 @@ async function call(name, args) {
 
 async function walk(course, parentId, depth, trail, stats) {
   if (depth > 10) return;
-  const r = await call('toledo_list_contents', { course_id: course.id, ...(parentId ? { parent_id: parentId } : {}) });
+  const r = await call('list_contents', { course_id: course.id, ...(parentId ? { parent_id: parentId } : {}) });
   if (!r) return;
   for (const item of r.data.items) {
     stats.items++;
@@ -39,7 +39,7 @@ async function walk(course, parentId, depth, trail, stats) {
     if (item.kind === 'other') report.otherKinds.push({ course: course.id, id: item.id, type: item.type, title: item.title });
     const path = [...trail, item.title].join(' / ');
     if (!report.samples[item.type]) report.samples[item.type] = { course: course.id, id: item.id, path };
-    const g = await call('toledo_get_content', { course_id: course.id, content_id: item.id });
+    const g = await call('get_content', { course_id: course.id, content_id: item.id });
     if (g) {
       const d = g.data;
       const hasSomething = d.body || d.description || d.link || d.attachments?.length || d.children?.length || d.hasChildren || d.instructions || d.due || d.target || d.kalturaEntryId || d.kind === "video gallery";
@@ -59,13 +59,13 @@ async function walk(course, parentId, depth, trail, stats) {
   }
 }
 
-const courses = await call('toledo_list_courses', { include_unavailable: process.env.CRAWL_ALL === 'true' });
+const courses = await call('list_courses', { include_unavailable: process.env.CRAWL_ALL === 'true' });
 for (const c of courses.data.courses) {
   if (only && c.id !== only) continue;
   const t0 = Date.now();
   const stats = { items: 0, slowest: 0 };
-  const ann = await call('toledo_list_announcements', { course_id: c.id, limit: 50 });
-  await call('toledo_get_course', { course_id: c.id });
+  const ann = await call('list_announcements', { course_id: c.id, limit: 50 });
+  await call('get_course', { course_id: c.id });
   await walk(c, undefined, 0, [], stats);
   const entry = { id: c.id, name: c.name, available: c.available, announcements: ann?.data.count ?? 'error', items: stats.items, seconds: Math.round((Date.now() - t0) / 1000), slowestCallMs: stats.slowest };
   report.courses.push(entry);
@@ -74,7 +74,7 @@ for (const c of courses.data.courses) {
 for (const [ext, f] of fileSamples) {
   const { name, ...args } = f;
   const t0 = Date.now();
-  const res = await client.callTool({ name: 'toledo_read_file', arguments: { ...args, max_chars: 1000 } }, undefined, { timeout: 180_000 });
+  const res = await client.callTool({ name: 'read_file', arguments: { ...args, max_chars: 1000 } }, undefined, { timeout: 180_000 });
   const txt = res.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
   const entry = { ext, name, args, ms: Date.now() - t0, isError: !!res.isError, preview: txt.replace(/^The data below[^\n]*\n\n/, '').slice(0, 160) };
   report.fileTests.push(entry);
