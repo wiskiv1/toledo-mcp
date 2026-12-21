@@ -170,6 +170,10 @@ app.get('/healthz', (_req, res) => {
 const httpServer = app.listen(config.port, config.host, () => {
   log.info(`toledo-mcp listening on ${config.host}:${config.port} (public URL ${config.publicBaseUrl})`);
   log.info(`auth mode: ${config.authMode}${config.authMode === 'token' ? ` (users: ${[...new Set(config.tokens.values())].join(', ')})` : ''}`);
+  log.info(`session scope: ${config.sessionScope}`);
+  if (config.sessionScope === 'thread' && config.authMode === 'none') {
+    log.warn('SESSION_SCOPE=thread with AUTH_MODE=none: anyone who can reach /mcp can start Toledo logins (each still needs their own QR approval; MAX_SESSIONS caps them)');
+  }
   if (config.authMode === 'jwt') warmUpJwks();
 });
 

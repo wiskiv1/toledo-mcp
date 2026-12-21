@@ -38,10 +38,14 @@ The KU Loket access is hard-limited to the timetable OData service (`ZC_EP_SCHED
 | `kuleuven_timetable` | Lecture timetable (uurrooster) from KU Loket, without exams. |
 | `logout` | Ends the session and closes its browser. |
 
+With `SESSION_SCOPE=thread` every tool except `login_start` also takes a required `session` argument (the
+token `login_start` returned).
+
 ## Session rules
 
 - **One Toledo session per user (bearer token), not per MCP connection.** Reconnecting or starting
-  a new chat reuses the login instead of asking for a new QR scan.
+  a new chat reuses the login instead of asking for a new QR scan. (With `SESSION_SCOPE=thread` it is one
+  session per `login_start` token instead; see "Session scope".)
 - **Idle timeout:** the session and its browser context close after `IDLE_TIMEOUT_MINUTES` (default 30)
   without a tool call. `logout` closes it immediately.
 - **Keepalive:** while logged in, the server pings `/users/me` every `KEEPALIVE_MINUTES` (default 5).
@@ -141,6 +145,34 @@ For OAuth clients like claude.ai the MCP endpoint must advertise its authorizati
 Optional `ACCOUNT_PINS="userId:r0123456"` restricts a user id to one KU Leuven account. By default
 any account may log in under any user id (e.g. a sibling checking their own Toledo through your client);
 sessions of different user ids never mix.
+
+### Session scope (`SESSION_SCOPE`)
+
+`AUTH_MODE` decides who the caller is; `SESSION_SCOPE` decides what a Toledo session belongs to.
+Every combination works.
+
+| Scope | A Toledo session belongs to | Effect |
+| --- | --- | --- |
+| `user` (default) | The user id | All of a user's chats share one login; a new chat needs no new QR scan. |
+| `thread` | One `login_start` token (of that user id) | Every chat logs in on its own. |
+
+With `SESSION_SCOPE=thread`, every `login_start` called without a `session` argument creates a new
+Toledo session and returns a random **session token** (`tls_...`). The agent must pass that token as
+the `session` argument to every other tool (`login_status`, `list_courses`, ..., `logout`); it is what
+picks the Toledo account a call works on. The token belongs to one chat: a second chat, or a second
+agent asked the same question, logs in again with its own QR scan. That is the trade-off of this scope.
+
+- Nothing is written to disk: `PERSIST_SESSIONS_DIR` is ignored, so a restart logs every chat out.
+- The server keeps only a SHA-256 hash of each token, bound to the user id: a token is useless under
+  another user id. A token stops working on `logout`, after `IDLE_TIMEOUT_MINUTES` without a call,
+  and on restart; the tools then tell the agent to call `login_start` again.
+- `login_start` with an existing `session` retries or checks that session's login (same token).
+- `ACCOUNT_PINS` still apply per user id.
+- With `AUTH_MODE=none` anyone who can reach `/mcp` can start logins (each still needs its own QR
+  approval). Use `token`, `header` or `jwt` to limit who may use the server.
+- `MAX_SESSIONS` (default 50, any scope) caps the open sessions, since each one is a browser context.
+- In the in-chat login view (MCP Apps) the token travels in the tool result, so the view keeps
+  refreshing the QR without the agent's help.
 
 ### Behind a gateway (example: agentgateway + authentik)
 

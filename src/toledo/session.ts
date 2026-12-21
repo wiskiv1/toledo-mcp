@@ -105,10 +105,19 @@ export class ToledoSession {
 
   private readonly storagePath?: string;
 
-  constructor(readonly userKey: string) {
+  /** Name used in log lines (never contains a secret). */
+  readonly label: string;
+
+  /**
+   * @param userKey the authenticated MCP user (used for ACCOUNT_PINS and the persisted file name)
+   * @param opts.label log name, defaults to userKey
+   * @param opts.persist save the cookie jar to PERSIST_SESSIONS_DIR (default true; thread scope never does)
+   */
+  constructor(readonly userKey: string, opts: { label?: string; persist?: boolean } = {}) {
+    this.label = opts.label ?? userKey;
     // User ids can be emails or JWT subjects: hash them into a safe, fixed-length file name.
     const fileId = createHash('sha256').update(userKey).digest('hex').slice(0, 32);
-    this.storagePath = config.persistDir ? path.join(config.persistDir, `${fileId}.json`) : undefined;
+    this.storagePath = config.persistDir && opts.persist !== false ? path.join(config.persistDir, `${fileId}.json`) : undefined;
   }
 
   /** Bring back a persisted login (cookie jar on disk) without a QR. */
@@ -121,10 +130,10 @@ export class ToledoSession {
           await this.onAuthenticated();
           return (this.state as SessionState) === 'authenticated';
         }
-        log.info(`[${this.userKey}] persisted session no longer valid`);
+        log.info(`[${this.label}] persisted session no longer valid`);
         await this.context?.clearCookies();
       } catch (err) {
-        log.warn(`[${this.userKey}] restore failed: ${errMsg(err)}`);
+        log.warn(`[${this.label}] restore failed: ${errMsg(err)}`);
       }
       return false;
     });
@@ -173,7 +182,7 @@ export class ToledoSession {
         }
         this.setState('awaiting_scan');
         this.pollTimer = setInterval(() => void this.pollLogin(), 1500);
-        log.info(`[${this.userKey}] QR ready, waiting for scan`);
+        log.info(`[${this.label}] QR ready, waiting for scan`);
       } catch (err) {
         this.fail(`could not reach the QR screen: ${errMsg(err)}`);
         throw err;
@@ -201,7 +210,7 @@ export class ToledoSession {
     if (this.state !== 'authenticated') throw new NotAuthenticatedError(this.notAuthenticatedMessage());
     let res = await this.rawGet(path, params);
     if (isAuthFailure(res)) {
-      log.info(`[${this.userKey}] API said unauthenticated, trying silent re-auth`);
+      log.info(`[${this.label}] API said unauthenticated, trying silent re-auth`);
       if (await this.silentReauth()) {
         res = await this.rawGet(path, params);
       }
@@ -335,7 +344,7 @@ export class ToledoSession {
   async close(reason: string, opts: { logout?: boolean; keepPersisted?: boolean } = {}): Promise<void> {
     if (this.state === 'closed') return;
     if (this.storagePath && !opts.keepPersisted) await rm(this.storagePath, { force: true }).catch(() => {});
-    log.info(`[${this.userKey}] closing session: ${reason}`);
+    log.info(`[${this.label}] closing session: ${reason}`);
     this.stopPolling();
     this.stopKeepalive();
     const ctx = this.context;
@@ -414,7 +423,7 @@ export class ToledoSession {
   /** Short, non-fatal click: the polling loop retries on the next tick anyway. */
   private async tryClick(selector: string): Promise<void> {
     await this.page!.locator(selector).filter({ visible: true }).first().click({ timeout: 3000 }).catch(err => {
-      log.info(`[${this.userKey}] click ${selector} skipped: ${errMsg(err).split('\n')[0]}`);
+      log.info(`[${this.label}] click ${selector} skipped: ${errMsg(err).split('\n')[0]}`);
     });
   }
 
@@ -495,12 +504,12 @@ export class ToledoSession {
       }
       // Mid-redirect or an unknown screen (e.g. an "expired" message). Restart the IdP flow if stuck.
       if (Date.now() - this.lastProgressAt > 20_000) {
-        log.info(`[${this.userKey}] login page stuck on ${url}, restarting IdP flow`);
+        log.info(`[${this.label}] login page stuck on ${url}, restarting IdP flow`);
         this.lastProgressAt = Date.now();
         await page.goto(config.toledoBaseUrl + '/', { waitUntil: 'domcontentloaded' });
       }
     } catch (err) {
-      log.warn(`[${this.userKey}] poll error: ${errMsg(err)}`);
+      log.warn(`[${this.label}] poll error: ${errMsg(err)}`);
     } finally {
       this.pollBusy = false;
     }
@@ -516,7 +525,7 @@ export class ToledoSession {
     const pinned = config.accountPins.get(this.userKey);
     if (pinned && account !== pinned) {
       // Optional pin (ACCOUNT_PINS): this MCP user may only use one specific KU Leuven account.
-      log.warn(`[${this.userKey}] login by an account other than the pinned one rejected`);
+      log.warn(`[${this.label}] login by an account other than the pinned one rejected`);
       await this.context?.clearCookies().catch(() => {});
       if (this.storagePath) await rm(this.storagePath, { force: true }).catch(() => {});
       this.fail('the QR was approved by a different KU Leuven account than the one this user is pinned to');
@@ -533,7 +542,7 @@ export class ToledoSession {
     this.setState('authenticated');
     this.startKeepalive();
     await this.persist();
-    log.info(`[${this.userKey}] authenticated as ${this.user.userName ?? this.user.id}`);
+    log.info(`[${this.label}] authenticated as ${this.user.userName ?? this.user.id}`);
     // Park the tab: the Ultra SPA burns CPU and we only need the cookies.
     await this.page?.goto('about:blank').catch(() => {});
   }
@@ -548,7 +557,7 @@ export class ToledoSession {
         const deadline = Date.now() + 20_000;
         while (Date.now() < deadline) {
           if (this.isAppUrl(page.url()) && (await this.probeAuth())) {
-            log.info(`[${this.userKey}] silent re-auth succeeded`);
+            log.info(`[${this.label}] silent re-auth succeeded`);
             await page.goto('about:blank').catch(() => {});
             return true;
           }
@@ -556,7 +565,7 @@ export class ToledoSession {
           await sleep(500);
         }
       } catch (err) {
-        log.warn(`[${this.userKey}] silent re-auth error: ${errMsg(err)}`);
+        log.warn(`[${this.label}] silent re-auth error: ${errMsg(err)}`);
       }
       return false;
     });
@@ -597,7 +606,7 @@ export class ToledoSession {
         if (isAuthFailure(res) && !(await this.silentReauth())) this.markExpired('Toledo session expired (keepalive)');
         else await this.persist();
       } catch (err) {
-        log.warn(`[${this.userKey}] keepalive error: ${errMsg(err)}`);
+        log.warn(`[${this.label}] keepalive error: ${errMsg(err)}`);
       }
     }, config.keepaliveMs);
   }
@@ -612,7 +621,7 @@ export class ToledoSession {
       await this.context.storageState({ path: this.storagePath });
       await chmod(this.storagePath, 0o600).catch(() => {});
     } catch (err) {
-      log.warn(`[${this.userKey}] could not persist session: ${errMsg(err)}`);
+      log.warn(`[${this.label}] could not persist session: ${errMsg(err)}`);
     }
   }
 
@@ -621,7 +630,7 @@ export class ToledoSession {
   }
 
   private fail(reason: string): void {
-    log.warn(`[${this.userKey}] login failed: ${reason}`);
+    log.warn(`[${this.label}] login failed: ${reason}`);
     this.stopPolling();
     this.qr = undefined;
     this.lastError = reason;
@@ -631,7 +640,7 @@ export class ToledoSession {
 
   private markExpired(reason: string): void {
     if (this.state !== 'authenticated') return;
-    log.info(`[${this.userKey}] ${reason}`);
+    log.info(`[${this.label}] ${reason}`);
     this.stopKeepalive();
     this.user = undefined;
     this.authenticatedAt = undefined;

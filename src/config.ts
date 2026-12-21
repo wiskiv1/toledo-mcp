@@ -41,6 +41,12 @@ const authMode = (process.env.AUTH_MODE ?? (auth.tokens.size ? 'token' : '')) as
 if (!['token', 'header', 'jwt', 'none'].includes(authMode)) {
   throw new Error('Set AUTH_MODE to token, header, jwt or none (or set MCP_AUTH_TOKENS for token mode). See README "Authentication".');
 }
+
+export type SessionScope = 'user' | 'thread';
+const sessionScope = (process.env.SESSION_SCOPE || 'user') as SessionScope;
+if (!['user', 'thread'].includes(sessionScope)) {
+  throw new Error('SESSION_SCOPE must be user or thread. See README "Session scope".');
+}
 if (authMode === 'token' && auth.tokens.size === 0) {
   throw new Error('AUTH_MODE=token needs MCP_AUTH_TOKENS. Example: MCP_AUTH_TOKENS="me:$(openssl rand -hex 32)"');
 }
@@ -72,6 +78,13 @@ export const config = {
    *  none   - single user, no authentication (local use only)
    */
   authMode,
+  /**
+   * What a Toledo session belongs to:
+   *  user   - one session per authenticated user, shared by all their chats
+   *  thread - login_start returns a session token that the agent passes with every tool call,
+   *           so each chat has its own Toledo login (bound to the user too). Never saved to disk.
+   */
+  sessionScope,
   authHeader: (process.env.AUTH_HEADER ?? 'x-forwarded-user').toLowerCase(),
   authJwtClaim: process.env.AUTH_JWT_CLAIM ?? 'sub',
   /** jwt mode: required `iss` of tokens; also where the JWKS is discovered (OpenID configuration). */
@@ -102,12 +115,14 @@ export const config = {
   loginTimeoutMs: int('LOGIN_TIMEOUT_MINUTES', 5) * 60_000,
   /** Tick "remember this device" on the IdP page (per KU Leuven FAQ it only changes the push type). */
   rememberDevice: process.env.REMEMBER_DEVICE === 'true',
+  /** Most Toledo sessions (browser contexts) open at once; new logins are refused above it. */
+  maxSessions: int('MAX_SESSIONS', 50),
   /** Expose debug_api_get (raw GET of any public API path). Development only. */
   debugTools: process.env.DEBUG_TOOLS === 'true',
   /**
    * Optional directory where logged-in cookie jars are saved, so a server restart does not
    * force a new QR scan (while the KU Leuven SSO session lives). Files hold live session
-   * cookies: keep the directory private. Deleted on logout and idle timeout.
+   * cookies: keep the directory private. Deleted on logout and idle timeout. Ignored with SESSION_SCOPE=thread.
    */
-  persistDir: process.env.PERSIST_SESSIONS_DIR || undefined,
+  persistDir: (sessionScope === 'user' && process.env.PERSIST_SESSIONS_DIR) || undefined,
 };

@@ -91,7 +91,8 @@ export function loginAppHtml(): string {
   const $ = (id) => document.getElementById(id);
   const show = (id) => { for (const s of ['loading', 'waiting', 'done', 'failed']) $(s).hidden = s !== id; };
   const app = new McpApps.App({ name: 'toledo-login', version: '1.0.0' }, {});
-  let qrVersion = -1, deepLink, loginUrl, timer, finished = false;
+  // session: thread-mode token from login_start's result; login_qr and retries must send it.
+  let qrVersion = -1, deepLink, loginUrl, session, timer, finished = false;
 
   function applyTheme(ctx) {
     if (ctx && ctx.theme) document.documentElement.dataset.theme = ctx.theme;
@@ -99,6 +100,7 @@ export function loginAppHtml(): string {
 
   function render(st) {
     if (!st) return;
+    if (st.session) session = st.session;
     if (st.loginUrl) { loginUrl = st.loginUrl; $('fallback').hidden = false; }
     if (st.state === 'authenticated') return finish(st.name);
     if (st.state === 'awaiting_scan' || st.state === 'starting') {
@@ -120,7 +122,9 @@ export function loginAppHtml(): string {
 
   async function poll() {
     try {
-      const res = await app.callServerTool({ name: 'login_qr', arguments: { known_version: qrVersion } });
+      const args = { known_version: qrVersion };
+      if (session) args.session = session;
+      const res = await app.callServerTool({ name: 'login_qr', arguments: args });
       render(res.structuredContent);
     } catch (e) { console.warn('toledo-login: refresh failed', e && e.message); }
   }
@@ -149,7 +153,16 @@ export function loginAppHtml(): string {
   };
   $('retry').onclick = async () => {
     finished = false; qrVersion = -1; show('loading');
-    try { await app.callServerTool({ name: 'login_start', arguments: {} }); } catch (e) {}
+    try {
+      const res = await app.callServerTool({ name: 'login_start', arguments: session ? { session } : {} });
+      if (res && res.isError) {
+        const t = (res.content || []).find((c) => c.type === 'text');
+        $('failText').textContent = (t && t.text) || 'Could not start a new login. Ask the assistant to start one.';
+        show('failed');
+        return;
+      }
+      render(res && res.structuredContent);
+    } catch (e) {}
     start();
   };
 
